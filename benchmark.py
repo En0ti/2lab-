@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 
 os.chdir(Path(__file__).resolve().parent)
-work = Path('benchmark_results')
+work = Path('benchmark_results_v3')
 work.mkdir(exist_ok=True)
 repeats = 3
 notes = Path('unravel_notes.txt')
@@ -35,7 +35,7 @@ def digest(path):
 
 def run(name, args, output):
     output.unlink(missing_ok=True)
-    p = subprocess.run([str((work / f'{name}.exe').resolve())], input='\n'.join(map(str, args))+'\n', text=True, capture_output=True, timeout=600, errors='replace')
+    p = subprocess.run([str((work / f'{name}.exe').resolve()), *map(str,args)], text=True, capture_output=True, timeout=600, errors='replace')
     if p.returncode:
         raise RuntimeError(f'{name}: exit {p.returncode}\n{p.stdout}\n{p.stderr}')
     def metric(key):
@@ -48,11 +48,11 @@ cases = []
 wav = work / 'result.wav'
 txt = work / 'result.txt'
 for mode, count in [(1,1), *[(m,c) for m in (2,3) for c in (2,4,8)]]:
-    args = [notes,wav,44100,mode] + ([count] if mode != 1 else []) + [0,1]
+    args = [notes,wav,44100,mode,count,1,0]
     cases.append(('ex1', {1:'single',2:'unsafe',3:'mutex'}[mode], count, 0, args, wav))
 for block in (4096,65536,262144):
     for mode,count in [(1,1),(2,2),(2,4),(2,8)]:
-        args = [8,*logs,txt,block,mode] + ([count] if mode == 2 else [])
+        args = [txt,block,mode,count,*logs]
         cases.append(('ex2','sync' if mode == 1 else 'async',count,block,args,txt))
 
 refs = {}

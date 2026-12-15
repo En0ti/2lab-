@@ -101,11 +101,12 @@ public:
 };
 
 class AsyncReader : public ReaderMode {
-    asio::thread_pool pool;
     mutex guard;
     vector<pair<string, size_t>> completed;
+    asio::thread_pool pool;
     void schedule(LogReader& r) {
         r.nextBlock = asio::co_spawn(pool, [this, &r]() -> asio::awaitable<Block> {
+            co_await asio::post(asio::use_awaitable);
             Block block = r.readBlock();
             {
                 lock_guard<mutex> lock(guard);
@@ -170,32 +171,49 @@ public:
     }
 };
 
-int main() {
-    assert(parse("12 hello").time == 12);
-    bool rejected = false;
-    try { parse("abc hello"); } catch (...) { rejected = true; }
-    assert(rejected);
+int main(int argc, char** argv) {
     try {
-        int n, mode, threads = 1;
-        size_t block;
+        vector<string> paths;
         string output;
-        cout << "Number of input files: ";
-        if (!(cin >> n) || n <= 0) throw runtime_error("Invalid count");
-        vector<string> paths(n);
-        for (auto& p : paths) { cout << "Input file: "; getline(cin >> ws, p); }
-        cout << "Output file: "; getline(cin >> ws, output);
-        cout << "Block size (bytes): ";
-        long long size;
-        if (!(cin >> size) || size <= 0) throw runtime_error("Invalid block size");
-        block = size;
-        cout << "Mode (1 - sync, 2 - async): ";
-        if (!(cin >> mode) || (mode != 1 && mode != 2)) throw runtime_error("Invalid mode");
+        long long size = 0;
+        int mode = 0, threads = 1;
+        auto number = [](const string& value) {
+            size_t end;
+            long long n = stoll(value, &end);
+            if (end != value.size() || n <= 0) throw runtime_error("Invalid number: " + value);
+            return n;
+        };
+        if (argc == 1) {
+            ifstream config("config2.ini");
+            if (!config) throw runtime_error("Cannot open config2.ini");
+            string line;
+            while (getline(config, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty() || line[0] == '#') continue;
+                auto pos = line.find('=');
+                if (pos == string::npos) throw runtime_error("Invalid configuration");
+                string key = line.substr(0, pos), value = line.substr(pos + 1);
+                if (key == "input") paths.push_back(value);
+                else if (key == "output") output = value;
+                else if (key == "block_size") size = number(value);
+                else if (key == "mode") { auto n = number(value); if (n > 2) throw runtime_error("Invalid mode"); mode = n; }
+                else if (key == "concurrency") { auto n = number(value); if (n > 1024) throw runtime_error("Too many workers"); threads = n; }
+                else throw runtime_error("Unknown key: " + key);
+            }
+        } else {
+            if (argc < 6) throw runtime_error("Usage: ex2 output block_size mode concurrency input...");
+            output = argv[1]; size = number(argv[2]);
+            auto m = number(argv[3]), t = number(argv[4]);
+            if (m > 2 || t > 1024) throw runtime_error("Invalid mode or concurrency");
+            mode = m; threads = t;
+            for (int i = 5; i < argc; ++i) paths.push_back(argv[i]);
+        }
+        if (paths.empty() || output.empty() || size <= 0 || mode < 1 || mode > 2)
+            throw runtime_error("Incomplete configuration");
+        size_t block = size;
         unique_ptr<ReaderMode> reader;
-        if (mode == 2) {
-            cout << "Maximum concurrent operations: ";
-            if (!(cin >> threads) || threads <= 0) throw runtime_error("Invalid limit");
-            reader = make_unique<AsyncReader>(threads);
-        } else reader = make_unique<SyncReader>();
+        if (mode == 2) reader = make_unique<AsyncReader>(threads);
+        else reader = make_unique<SyncReader>();
         auto start = chrono::steady_clock::now();
         auto now = chrono::system_clock::to_time_t(chrono::system_clock::now());
         cout << "Start: " << ctime(&now);

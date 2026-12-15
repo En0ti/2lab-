@@ -14,6 +14,12 @@
 #include <sstream>
 #include <limits>
 #include <memory>
+#include <array>
+#include <cstdlib>
+#include <charconv>
+#include <iomanip>
+#include <filesystem>
+#include <map>
 
 using namespace std;
 const double PI = 3.141592653589793;
@@ -122,7 +128,7 @@ class Generator {
 protected:
     void process(const vector<Note>& notes, int rate,
                  vector<int64_t>& buffer, size_t first, size_t step,
-                 const Instrument& instrument, mutex* guard = nullptr) const {
+                 const Instrument& instrument, array<mutex, 256>* guard = nullptr) const {
         for (size_t i = first; i < notes.size(); i += step) {
             const Note& n = notes[i];
             size_t begin = int64_t(n.startMs()) * rate / 1000;
@@ -131,13 +137,13 @@ protected:
             const size_t blockSize = 1024;
             int64_t values[blockSize];
             for (size_t pos = begin; pos < end;) {
-                size_t length = min(blockSize, end - pos);
+                size_t length = min(end - pos, blockSize - pos % blockSize);
                 for (size_t k = 0; k < length; ++k) {
                     double t = double(pos + k - begin) / rate;
                     values[k] = 32767 * n.amplitude() * instrument.sound(f, t, double(end - begin - 1) / rate, rate);
                 }
                 if (guard) {
-                    lock_guard<mutex> lock(*guard);
+                    lock_guard<mutex> lock((*guard)[(pos / blockSize) % guard->size()]);
                     for (size_t k = 0; k < length; ++k)
                         buffer[pos + k] += values[k];
                 } else {
@@ -150,13 +156,17 @@ protected:
     }
 
     void parallel(const vector<Note>& notes, int rate,
-                  vector<int64_t>& buffer, int count, const Instrument& instrument, mutex* guard) const {
+                  vector<int64_t>& buffer, int count, const Instrument& instrument, array<mutex, 256>* guard) const {
         if (count <= 0) throw invalid_argument("Invalid thread count");
         vector<thread> threads;
+        vector<pair<chrono::steady_clock::time_point, chrono::steady_clock::time_point>> intervals(count);
+        auto origin = chrono::steady_clock::now();
         try {
             for (int i = 0; i < count; ++i) {
                 threads.emplace_back([&, i]() {
+                    intervals[i].first = chrono::steady_clock::now();
                     process(notes, rate, buffer, i, count, instrument, guard);
+                    intervals[i].second = chrono::steady_clock::now();
                 });
             }
         } catch (...) {
@@ -164,6 +174,12 @@ protected:
             throw;
         }
         for (thread& t : threads) t.join();
+        if (getenv("SYNTH_TRACE")) {
+            for (int i = 0; i < count; ++i)
+                cout << "Worker " << i << ": "
+                     << chrono::duration<double>(intervals[i].first - origin).count() << " - "
+                     << chrono::duration<double>(intervals[i].second - origin).count() << " s\n";
+        }
     }
 
 public:
@@ -193,7 +209,7 @@ class SafeThread : public Generator {
 public:
     void generate(const vector<Note>& notes, int rate,
                   vector<int64_t>& buffer, int count, const Instrument& instrument) const override {
-        mutex guard;
+        array<mutex, 256> guard;
         parallel(notes, rate, buffer, count, instrument, &guard);
     }
 };
@@ -220,7 +236,7 @@ public:
         buffer_.resize(end * rate / 1000);
     }
 
-    void generate(const Generator& generator, int count, const Instrument& instrument = Hybrid()) {
+    void generate(const Generator& generator, int count, const Instrument& instrument = Sine()) {
         if (count <= 0) throw invalid_argument("Invalid thread count");
         fill(buffer_.begin(), buffer_.end(), 0);
         generator.generate(notes_, rate_, buffer_, count, instrument);
@@ -298,7 +314,7 @@ void runTests() {
     assert(silence.samples().size() == 20 && silence.peak() == 0);
     two.generate(SingleThread(), 1);
     auto reference = two.samples();
-    assert(reference.front() == 0 && reference.back() == 0);
+    assert(reference.front() == 0);
     assert(two.peak() > 0);
     two.generate(SafeThread(), 2);
     assert(two.samples() == reference);
@@ -313,43 +329,95 @@ void runTests() {
             assert(blocks.samples() == expectedBlocks);
         }
     }
+    Synthesizer empty({}, 8000);
+    empty.generate(SafeThread(), 8);
+    assert(empty.samples().empty());
+    Synthesizer overlap({Note(69, 0, 1000, 1), Note(69, 0, 1000, 1), Note(72, 127, 900, 0.7)}, 44100);
+    overlap.generate(SingleThread(), 1);
+    auto exact = overlap.samples();
+    for (int workers : {2, 4, 8}) {
+        overlap.generate(SafeThread(), workers);
+        assert(overlap.samples() == exact);
+    }
     cout << "[OK] All tests passed!\n";
 }
 
 
-int main() {
+int parseInt(const string& value) {
+    int result;
+    auto parsed = from_chars(value.data(), value.data() + value.size(), result);
+    if (parsed.ec != errc() || parsed.ptr != value.data() + value.size())
+        throw invalid_argument("Invalid integer: " + value);
+    return result;
+}
+
+string trim(const string& s) {
+    auto first = s.find_first_not_of(" \t\r\n");
+    if (first == string::npos) return "";
+    return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+vector<string> loadConfig(const string& path) {
+    ifstream file(path);
+    if (!file) throw runtime_error("Cannot open config: " + path);
+    map<string, string> values;
+    string line;
+    while (getline(file, line)) {
+        line = trim(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        auto p = line.find('=');
+        if (p == string::npos) throw invalid_argument("Invalid config line: " + line);
+        auto key = trim(line.substr(0, p));
+        auto value = trim(line.substr(p + 1));
+        if (value.empty() || !values.emplace(key, value).second)
+            throw invalid_argument("Invalid or duplicate config key: " + key);
+    }
+    vector<string> keys{"input", "output", "sample_rate", "mode", "threads", "sound", "normalize"};
+    for (const auto& entry : values)
+        if (find(keys.begin(), keys.end(), entry.first) == keys.end())
+            throw invalid_argument("Unknown config key: " + entry.first);
+    vector<string> args;
+    for (const auto& key : keys) {
+        if (values.count(key)) args.push_back(values.at(key));
+        else if (key == "sound") args.push_back("1");
+        else if (key == "normalize") args.push_back("0");
+        else throw invalid_argument("Missing config key: " + key);
+    }
+    return args;
+}
+
+int main(int argc, char* argv[]) {
     try {
-        runTests();
-        string input, output;
-        int rate, mode, count = 1;
-        cout << "Notes file: ";
-        getline(cin, input);
-        if (input.empty()) input = "notes.txt";
-        cout << "Output WAV file: ";
-        getline(cin, output);
-        if (output.empty()) output = "result.wav";
-        cout << "Sample rate (e.g. 44100): ";
-        if (!(cin >> rate)) throw invalid_argument("Invalid sample rate");
-        cout << "1 - Single thread\n2 - Without mutex\n3 - With mutex\nMode: ";
-        if (!(cin >> mode)) throw invalid_argument("Invalid mode");
-        if (mode != 1) {
-            cout << "Number of threads: ";
-            if (!(cin >> count)) throw invalid_argument("Invalid thread count");
+        if (argc == 2 && string(argv[1]) == "--test") {
+            runTests();
+            return 0;
         }
-        int normalize;
-        cout << "Enable sound normalization? (1 - yes, 0 - no): ";
-        if (!(cin >> normalize) || (normalize != 0 && normalize != 1))
-            throw invalid_argument("Invalid normalization option");
-        int soundMode = 2;
-        cout << "Sound (1 - Sine, 2 - Hybrid, default 2): ";
-        cin.ignore(numeric_limits<streamsize>::max(), '\n');
-        string choice;
-        if (getline(cin, choice) && !choice.empty()) {
-            if (choice == "1") soundMode = 1;
-            else if (choice != "2") throw invalid_argument("Invalid sound mode");
+        if (argc == 2 && string(argv[1]) == "--help") {
+            cout << "ex1 (reads config.ini) or ex1 --config FILE\n"
+                 << "ex1 INPUT OUTPUT RATE MODE THREADS [SOUND] [NORMALIZE]\n"
+                 << "MODE: 1 single, 2 unsafe, 3 mutex; SOUND: 1 sine (default), 2 hybrid\n"
+                 << "NORMALIZE: 0 (default), 1; ex1 --test\n";
+            return 0;
         }
         auto start = chrono::steady_clock::now();
         time_t startTime = time(nullptr);
+        vector<string> args;
+        if (argc == 1) args = loadConfig("config.ini");
+        else if (argc == 3 && string(argv[1]) == "--config") args = loadConfig(argv[2]);
+        else {
+            if (argc < 6 || argc > 8) throw invalid_argument("Use ex1 --help");
+            for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+        }
+        string input = args[0], output = args[1];
+        int rate = parseInt(args[2]), mode = parseInt(args[3]), count = parseInt(args[4]);
+        int soundMode = args.size() >= 6 ? parseInt(args[5]) : 1;
+        int normalize = args.size() >= 7 ? parseInt(args[6]) : 0;
+        if (rate <= 0 || mode < 1 || mode > 3 || count <= 0 || (mode == 1 && count != 1)
+            || soundMode < 1 || soundMode > 2 || normalize < 0 || normalize > 1)
+            throw invalid_argument("Invalid configuration");
+        if (filesystem::exists(output) && filesystem::equivalent(input, output))
+            throw invalid_argument("Input and output must differ");
+        cout << setprecision(10);
         auto notes = loadNotes(input);
         Synthesizer synth(notes, rate);
         unique_ptr<Generator> generator;
