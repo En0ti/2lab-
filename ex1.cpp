@@ -128,15 +128,23 @@ protected:
             size_t begin = int64_t(n.startMs()) * rate / 1000;
             size_t end = (int64_t(n.startMs()) + n.durationMs()) * rate / 1000;
             double f = n.frequency();
-            for (size_t j = begin; j < end; ++j) {
-                double t = double(j - begin) / rate;
-                int64_t value = 32767 * n.amplitude() * instrument.sound(f, t, double(end - begin - 1) / rate, rate);
+            const size_t blockSize = 1024;
+            int64_t values[blockSize];
+            for (size_t pos = begin; pos < end;) {
+                size_t length = min(blockSize, end - pos);
+                for (size_t k = 0; k < length; ++k) {
+                    double t = double(pos + k - begin) / rate;
+                    values[k] = 32767 * n.amplitude() * instrument.sound(f, t, double(end - begin - 1) / rate, rate);
+                }
                 if (guard) {
                     lock_guard<mutex> lock(*guard);
-                    buffer[j] += value;
+                    for (size_t k = 0; k < length; ++k)
+                        buffer[pos + k] += values[k];
                 } else {
-                    buffer[j] += value;
+                    for (size_t k = 0; k < length; ++k)
+                        buffer[pos + k] += values[k];
                 }
+                pos += length;
             }
         }
     }
@@ -294,6 +302,17 @@ void runTests() {
     assert(two.peak() > 0);
     two.generate(SafeThread(), 2);
     assert(two.samples() == reference);
+    Synthesizer blocks({Note(69, 0, 500, 0.5), Note(72, 17, 450, 0.7)}, 8000);
+    Sine sine;
+    Hybrid hybrid;
+    for (const Instrument* instrument : vector<const Instrument*>{&sine, &hybrid}) {
+        blocks.generate(SingleThread(), 1, *instrument);
+        auto expectedBlocks = blocks.samples();
+        for (int count : {2, 4, 8}) {
+            blocks.generate(SafeThread(), count, *instrument);
+            assert(blocks.samples() == expectedBlocks);
+        }
+    }
     cout << "[OK] All tests passed!\n";
 }
 
@@ -321,6 +340,14 @@ int main() {
         cout << "Enable sound normalization? (1 - yes, 0 - no): ";
         if (!(cin >> normalize) || (normalize != 0 && normalize != 1))
             throw invalid_argument("Invalid normalization option");
+        int soundMode = 2;
+        cout << "Sound (1 - Sine, 2 - Hybrid, default 2): ";
+        cin.ignore(numeric_limits<streamsize>::max(), '\n');
+        string choice;
+        if (getline(cin, choice) && !choice.empty()) {
+            if (choice == "1") soundMode = 1;
+            else if (choice != "2") throw invalid_argument("Invalid sound mode");
+        }
         auto start = chrono::steady_clock::now();
         time_t startTime = time(nullptr);
         auto notes = loadNotes(input);
@@ -330,16 +357,26 @@ int main() {
         else if (mode == 2) generator = make_unique<UnsafeThread>();
         else if (mode == 3) generator = make_unique<SafeThread>();
         else throw invalid_argument("Invalid mode");
-        synth.generate(*generator, count);
-        auto wet = Reverb::apply(synth.samples(), rate);
+        Sine sine;
+        Hybrid hybrid;
+        const Instrument& instrument = soundMode == 1
+            ? static_cast<const Instrument&>(sine)
+            : static_cast<const Instrument&>(hybrid);
+        auto generationStart = chrono::steady_clock::now();
+        synth.generate(*generator, count, instrument);
+        auto generationEnd = chrono::steady_clock::now();
+        vector<int64_t> wet;
+        if (soundMode == 2) wet = Reverb::apply(synth.samples(), rate);
+        const auto& samples = soundMode == 2 ? wet : synth.samples();
         int64_t peak = 0;
-        for (int64_t v : wet) peak = max(peak, v < 0 ? -v : v);
-        WavWriter::save(output, wet, rate, normalize == 1);
+        for (int64_t v : samples) peak = max(peak, v < 0 ? -v : v);
+        WavWriter::save(output, samples, rate, normalize == 1);
         auto end = chrono::steady_clock::now();
         time_t endTime = time(nullptr);
         cout << "Start: " << ctime(&startTime);
         cout << "End: " << ctime(&endTime);
         cout << "Elapsed: " << chrono::duration<double>(end - start).count() << " s\n";
+        cout << "Generation: " << chrono::duration<double>(generationEnd - generationStart).count() << " s\n";
         cout << "Notes: " << notes.size() << '\n';
         cout << "Duration: " << synth.duration() << " s\n";
         cout << "Samples: " << synth.samples().size() << '\n';

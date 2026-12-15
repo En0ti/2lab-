@@ -11,6 +11,9 @@
 #include <cassert>
 #include <filesystem>
 #include <optional>
+#include <future>
+#include <mutex>
+#include <sstream>
 using namespace std;
 namespace asio = boost::asio;
 
@@ -29,86 +32,106 @@ Event parse(const string& line) {
     return {time, line};
 }
 
+struct Block {
+    string data;
+    bool eof;
+};
+
 class LogReader {
     ifstream file;
-    vector<char> block;
+    size_t blockSize;
     string pending;
+    size_t pos = 0;
     bool eof = false;
     optional<long long> previous;
 public:
     string name;
     optional<Event> current;
-    LogReader(string path, size_t size): file(path, ios::binary), block(size), name(path) {
+    future<Block> nextBlock;
+    LogReader(string path, size_t size): file(path, ios::binary), blockSize(size), name(path) {
         if (!file) throw runtime_error("Cannot open " + path);
     }
-    size_t readBlock() {
-        file.read(block.data(), block.size());
-        size_t n = file.gcount();
-        if (file.bad() || (file.fail() && !file.eof())) throw runtime_error("Read error");
-        pending.append(block.data(), n);
-        eof = file.eof();
-        return n;
+    Block readBlock() {
+        string data(blockSize, '\0');
+        file.read(data.data(), data.size());
+        data.resize(file.gcount());
+        if (file.bad() || (file.fail() && !file.eof())) throw runtime_error(name + ": Read error");
+        return {move(data), file.eof()};
     }
+    void accept(Block block) {
+        pending.erase(0, pos);
+        pos = 0;
+        pending += block.data;
+        eof = block.eof;
+    }
+    bool finished() const { return eof; }
     bool extract() {
-        auto pos = pending.find('\n');
-        if (pos == string::npos && !eof) return false;
-        if (pending.empty()) { current.reset(); return true; }
-        string line = pending.substr(0, pos);
-        pending.erase(0, pos == string::npos ? pending.size() : pos + 1);
+        auto end = pending.find('\n', pos);
+        if (end == string::npos && !eof) return false;
+        if (pos == pending.size()) { current.reset(); return true; }
+        string line = pending.substr(pos, end == string::npos ? end : end - pos);
+        pos = end == string::npos ? pending.size() : end + 1;
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        current = parse(line);
-        if (previous && current->time < *previous) throw runtime_error("Unsorted file");
-        previous = current->time;
+        try {
+            current = parse(line);
+            if (previous && current->time < *previous) throw runtime_error("Unsorted file");
+            previous = current->time;
+        } catch (const exception& e) { throw runtime_error(name + ": " + e.what()); }
         return true;
     }
 };
 
 class ReaderMode {
 public:
-    virtual void advance(vector<LogReader*>& readers) = 0;
+    virtual void start(vector<LogReader*>& readers) = 0;
+    virtual void advance(LogReader& reader) = 0;
+    virtual void finish() {}
+    virtual void report() {}
     virtual ~ReaderMode() = default;
 };
 
 class SyncReader : public ReaderMode {
 public:
-    void advance(vector<LogReader*>& readers) override {
-        for (auto r : readers) {
-            try { while (!r->extract()) r->readBlock(); }
-            catch (const exception& e) { throw runtime_error(r->name + ": " + e.what()); }
-        }
+    void start(vector<LogReader*>& readers) override {
+        for (auto r : readers) advance(*r);
+    }
+    void advance(LogReader& r) override {
+        while (!r.extract()) r.accept(r.readBlock());
     }
 };
 
 class AsyncReader : public ReaderMode {
     asio::thread_pool pool;
-    asio::io_context io;
-    size_t limit;
-    asio::awaitable<void> next(LogReader& r) {
-        while (!r.extract()) {
-            auto result = co_await asio::co_spawn(pool, [&r]() -> asio::awaitable<size_t> {
-                co_return r.readBlock();
-            }, asio::use_awaitable);
-            cout << "Read completed: " << r.name << " (" << result << " bytes)\n";
-        }
+    mutex guard;
+    vector<pair<string, size_t>> completed;
+    void schedule(LogReader& r) {
+        r.nextBlock = asio::co_spawn(pool, [this, &r]() -> asio::awaitable<Block> {
+            Block block = r.readBlock();
+            {
+                lock_guard<mutex> lock(guard);
+                completed.emplace_back(r.name, block.data.size());
+            }
+            co_return move(block);
+        }, asio::use_future);
     }
 public:
-    explicit AsyncReader(size_t n): pool(n), limit(n) {}
-    void advance(vector<LogReader*>& readers) override {
-        for (size_t i = 0; i < readers.size(); i += limit) {
-            exception_ptr error;
-            io.restart();
-            for (size_t j = i; j < readers.size() && j-i < limit; ++j) {
-                auto r = readers[j];
-                asio::co_spawn(io, next(*r), [&, r](exception_ptr e) {
-                    if (e && !error) {
-                        try { rethrow_exception(e); }
-                        catch (const exception& ex) { error = make_exception_ptr(runtime_error(r->name + ": " + ex.what())); }
-                    }
-                });
-            }
-            io.run();
-            if (error) rethrow_exception(error);
+    explicit AsyncReader(size_t n): pool(n) {}
+    void start(vector<LogReader*>& readers) override {
+        for (auto r : readers) schedule(*r);
+        for (auto r : readers) advance(*r);
+    }
+    void advance(LogReader& r) override {
+        while (!r.extract()) {
+            r.accept(r.nextBlock.get());
+            if (!r.finished()) schedule(r);
         }
+    }
+    void finish() override { pool.join(); }
+    void report() override {
+        ofstream log("read_completion.log");
+        for (auto& [name, bytes] : completed) log << name << " " << bytes << " bytes\n";
+        if (!log) throw runtime_error("Cannot write completion log");
+        cout << "Read operations: " << completed.size() << '\n';
     }
 };
 
@@ -126,7 +149,8 @@ public:
         }
         ofstream out(output);
         if (!out) throw runtime_error("Cannot open output");
-        mode.advance(active);
+        try {
+        mode.start(active);
         size_t count = 0;
         while (true) {
             LogReader* best = nullptr;
@@ -136,12 +160,13 @@ public:
             out << best->current->line << '\n';
             if (!out) throw runtime_error("Write error");
             ++count;
-            vector<LogReader*> one{best};
-            mode.advance(one);
+            mode.advance(*best);
         }
         out.close();
         if (!out) throw runtime_error("Write error");
+        mode.finish();
         return count;
+        } catch (...) { mode.finish(); throw; }
     }
 };
 
@@ -178,5 +203,6 @@ int main() {
         now = chrono::system_clock::to_time_t(chrono::system_clock::now());
         cout << "End: " << ctime(&now);
         cout << "Elapsed: " << chrono::duration<double>(chrono::steady_clock::now()-start).count() << " s\nEvents: " << count << '\n';
+        reader->report();
     } catch (const exception& e) { cerr << e.what() << '\n'; return 1; }
 }
