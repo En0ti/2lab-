@@ -14,6 +14,7 @@
 #include <future>
 #include <mutex>
 #include <sstream>
+#include <algorithm>
 using namespace std;
 namespace asio = boost::asio;
 
@@ -170,6 +171,25 @@ public:
         } catch (...) { mode.finish(); throw; }
     }
 };
+void addInputs(vector<string>& paths, const string& path) {
+    if (filesystem::is_directory(path)) {
+        vector<string> files;
+
+        for (const auto& entry : filesystem::directory_iterator(path)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".txt")
+                files.push_back(entry.path().string());
+        }
+
+        sort(files.begin(), files.end());
+
+        if (files.empty())
+            throw runtime_error("No log files in " + path);
+
+        paths.insert(paths.end(), files.begin(), files.end());
+    } else {
+        paths.push_back(path);
+    }
+}
 
 int main(int argc, char** argv) {
     try {
@@ -193,7 +213,8 @@ int main(int argc, char** argv) {
                 auto pos = line.find('=');
                 if (pos == string::npos) throw runtime_error("Invalid configuration");
                 string key = line.substr(0, pos), value = line.substr(pos + 1);
-                if (key == "input") paths.push_back(value);
+                if (key == "input" || key == "input_dir")
+                    addInputs(paths, value);
                 else if (key == "output") output = value;
                 else if (key == "block_size") size = number(value);
                 else if (key == "mode") { auto n = number(value); if (n > 2) throw runtime_error("Invalid mode"); mode = n; }
@@ -206,7 +227,7 @@ int main(int argc, char** argv) {
             auto m = number(argv[3]), t = number(argv[4]);
             if (m > 2 || t > 1024) throw runtime_error("Invalid mode or concurrency");
             mode = m; threads = t;
-            for (int i = 5; i < argc; ++i) paths.push_back(argv[i]);
+            for (int i = 5; i < argc; ++i) addInputs(paths, argv[i]);
         }
         if (paths.empty() || output.empty() || size <= 0 || mode < 1 || mode > 2)
             throw runtime_error("Incomplete configuration");
