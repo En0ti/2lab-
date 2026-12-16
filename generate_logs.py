@@ -21,9 +21,9 @@ for i in range(8):
     size = 0
 
     with open(folder / f"log{i + 1}.txt", "wb") as file:
-        while size < 17 * 1024 * 1024:
+        while size < 128 * 1024 * 1024:
             timestamp += random.randint(0, 10)
-            message = random.choice(messages)
+            message = random.choice(messages) + " X" * 512
             line = f"{timestamp} {message}\n".encode()
             file.write(line)
             size += len(line)
