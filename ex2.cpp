@@ -1,5 +1,15 @@
 #include <utility>
+#include <algorithm>
+#include <queue>
+#include <deque>
+#include <thread>
+#include <functional>
+#include <limits>
+#include <cstdint>
 #include <boost/asio.hpp>
+#ifdef _WIN32
+#include <boost/asio/windows/random_access_handle.hpp>
+#endif
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -14,7 +24,6 @@
 #include <future>
 #include <mutex>
 #include <sstream>
-#include <algorithm>
 using namespace std;
 namespace asio = boost::asio;
 
@@ -47,6 +56,8 @@ class LogReader {
     optional<long long> previous;
 public:
     string name;
+    size_t index = 0;
+    size_t capacity() const { return blockSize; }
     optional<Event> current;
     future<Block> nextBlock;
     LogReader(string path, size_t size): file(path, ios::binary), blockSize(size), name(path) {
@@ -102,38 +113,122 @@ public:
 };
 
 class AsyncReader : public ReaderMode {
+#ifdef _WIN32
+    asio::io_context io;
+    asio::executor_work_guard<asio::io_context::executor_type> work;
+    using Handle = asio::windows::random_access_handle;
+    vector<unique_ptr<Handle>> handles;
+    vector<uint64_t> offsets;
+    deque<function<void()>> pending;
+    size_t limit, active = 0;
+    thread worker;
+#else
     mutex guard;
-    vector<pair<string, size_t>> completed;
     asio::thread_pool pool;
+#endif
+    vector<pair<size_t, size_t>> completed;
+    vector<string> names;
+    double waitSeconds = 0;
+#ifdef _WIN32
+    void pump() {
+        while (active < limit && !pending.empty()) {
+            auto job = move(pending.front());
+            pending.pop_front();
+            ++active;
+            job();
+        }
+    }
+    asio::awaitable<Block> read(LogReader& r) {
+        string data(r.capacity(), '\0');
+        boost::system::error_code ec;
+        auto& offset = offsets[r.index];
+        size_t n = co_await asio::async_read_at(*handles[r.index], offset,
+            asio::buffer(data), asio::redirect_error(asio::use_awaitable, ec));
+        if (ec && ec != asio::error::eof)
+            throw boost::system::system_error(ec);
+        offset += n;
+        data.resize(n);
+        completed.emplace_back(r.index, n);
+        co_return Block{move(data), ec == asio::error::eof || n == 0};
+    }
+#endif
     void schedule(LogReader& r) {
+#ifdef _WIN32
+        auto promise = make_shared<std::promise<Block>>();
+        r.nextBlock = promise->get_future();
+        asio::post(io, [this, &r, promise] {
+            pending.emplace_back([this, &r, promise] {
+                asio::co_spawn(io, read(r), [this, promise](exception_ptr e, Block block) {
+                    if (e) promise->set_exception(e);
+                    else promise->set_value(move(block));
+                    --active;
+                    pump();
+                });
+            });
+            pump();
+        });
+#else
         r.nextBlock = asio::co_spawn(pool, [this, &r]() -> asio::awaitable<Block> {
-            co_await asio::post(asio::use_awaitable);
             Block block = r.readBlock();
             {
                 lock_guard<mutex> lock(guard);
-                completed.emplace_back(r.name, block.data.size());
+                completed.emplace_back(r.index, block.data.size());
             }
             co_return move(block);
         }, asio::use_future);
+#endif
     }
 public:
-    explicit AsyncReader(size_t n): pool(n) {}
+    explicit AsyncReader(size_t n)
+#ifdef _WIN32
+        : work(asio::make_work_guard(io)), limit(n) {}
+#else
+        : pool(n) {}
+#endif
     void start(vector<LogReader*>& readers) override {
+        for (auto r : readers) {
+            names.push_back(r->name);
+#ifdef _WIN32
+            auto handle = make_unique<Handle>(io);
+            HANDLE h = CreateFileW(filesystem::path(r->name).wstring().c_str(), GENERIC_READ,
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            if (h == INVALID_HANDLE_VALUE) throw runtime_error("Cannot open async: " + r->name);
+            boost::system::error_code ec;
+            handle->assign(h, ec);
+            if (ec) { CloseHandle(h); throw boost::system::system_error(ec); }
+            handles.push_back(move(handle));
+            offsets.push_back(0);
+#endif
+        }
+#ifdef _WIN32
+        worker = thread([this] { io.run(); });
+#endif
         for (auto r : readers) schedule(*r);
         for (auto r : readers) advance(*r);
     }
     void advance(LogReader& r) override {
         while (!r.extract()) {
-            r.accept(r.nextBlock.get());
+            auto start = chrono::steady_clock::now();
+            Block block = r.nextBlock.get();
+            waitSeconds += chrono::duration<double>(chrono::steady_clock::now()-start).count();
+            r.accept(move(block));
             if (!r.finished()) schedule(r);
         }
     }
-    void finish() override { pool.join(); }
+    void finish() override {
+#ifdef _WIN32
+        work.reset();
+        if (worker.joinable()) worker.join();
+#else
+        pool.join();
+#endif
+    }
     void report() override {
         ofstream log("read_completion.log");
-        for (auto& [name, bytes] : completed) log << name << " " << bytes << " bytes\n";
+        for (auto& [index, bytes] : completed) log << names[index] << " " << bytes << " bytes\n";
         if (!log) throw runtime_error("Cannot write completion log");
         cout << "Read operations: " << completed.size() << '\n';
+        cout << "Read wait: " << waitSeconds << " s\n";
     }
 };
 
@@ -147,6 +242,7 @@ public:
                 (filesystem::exists(output) && filesystem::equivalent(path, output)))
                 throw runtime_error("Output equals input");
             readers.push_back(make_unique<LogReader>(path, block));
+            readers.back()->index = active.size();
             active.push_back(readers.back().get());
         }
         ofstream out(output);
@@ -154,16 +250,29 @@ public:
         try {
         mode.start(active);
         size_t count = 0;
-        while (true) {
-            LogReader* best = nullptr;
-            for (auto& r : readers)
-                if (r->current && (!best || r->current->time < best->current->time)) best = r.get();
-            if (!best) break;
-            out << best->current->line << '\n';
-            if (!out) throw runtime_error("Write error");
+        auto compare = [](LogReader* a, LogReader* b) {
+            if (a->current->time != b->current->time) return a->current->time > b->current->time;
+            return a->index > b->index;
+        };
+        priority_queue<LogReader*, vector<LogReader*>, decltype(compare)> queue(compare);
+        for (auto r : active) if (r->current) queue.push(r);
+        string buffer;
+        buffer.reserve(1024 * 1024);
+        while (!queue.empty()) {
+            auto best = queue.top();
+            queue.pop();
+            buffer += best->current->line;
+            buffer += '\n';
+            if (buffer.size() >= 1024 * 1024) {
+                out.write(buffer.data(), buffer.size());
+                if (!out) throw runtime_error("Write error");
+                buffer.clear();
+            }
             ++count;
             mode.advance(*best);
+            if (best->current) queue.push(best);
         }
+        out.write(buffer.data(), buffer.size());
         out.close();
         if (!out) throw runtime_error("Write error");
         mode.finish();
@@ -171,24 +280,16 @@ public:
         } catch (...) { mode.finish(); throw; }
     }
 };
+
 void addInputs(vector<string>& paths, const string& path) {
-    if (filesystem::is_directory(path)) {
-        vector<string> files;
-
-        for (const auto& entry : filesystem::directory_iterator(path)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".txt")
-                files.push_back(entry.path().string());
-        }
-
-        sort(files.begin(), files.end());
-
-        if (files.empty())
-            throw runtime_error("No log files in " + path);
-
-        paths.insert(paths.end(), files.begin(), files.end());
-    } else {
-        paths.push_back(path);
-    }
+    if (!filesystem::is_directory(path)) { paths.push_back(path); return; }
+    vector<string> files;
+    for (const auto& entry : filesystem::directory_iterator(path))
+        if (entry.is_regular_file() && entry.path().extension() == ".txt")
+            files.push_back(entry.path().string());
+    sort(files.begin(), files.end());
+    if (files.empty()) throw runtime_error("No log files in " + path);
+    paths.insert(paths.end(), files.begin(), files.end());
 }
 
 int main(int argc, char** argv) {
@@ -213,8 +314,7 @@ int main(int argc, char** argv) {
                 auto pos = line.find('=');
                 if (pos == string::npos) throw runtime_error("Invalid configuration");
                 string key = line.substr(0, pos), value = line.substr(pos + 1);
-                if (key == "input" || key == "input_dir")
-                    addInputs(paths, value);
+                if (key == "input" || key == "input_dir") addInputs(paths, value);
                 else if (key == "output") output = value;
                 else if (key == "block_size") size = number(value);
                 else if (key == "mode") { auto n = number(value); if (n > 2) throw runtime_error("Invalid mode"); mode = n; }
@@ -229,19 +329,24 @@ int main(int argc, char** argv) {
             mode = m; threads = t;
             for (int i = 5; i < argc; ++i) addInputs(paths, argv[i]);
         }
-        if (paths.empty() || output.empty() || size <= 0 || mode < 1 || mode > 2)
-            throw runtime_error("Incomplete configuration");
-        size_t block = size;
+        if (paths.empty() || output.empty() || size <= 0 || mode < 1 || mode > 2 || size > numeric_limits<int>::max())
+            throw runtime_error("Incomplete or invalid configuration");
+        if (mode == 2) {
+            auto log = filesystem::weakly_canonical("read_completion.log");
+            if (filesystem::weakly_canonical(output) == log) throw runtime_error("Output equals completion log");
+            for (auto& path : paths) if (filesystem::weakly_canonical(path) == log) throw runtime_error("Input equals completion log");
+        }
+        auto start = chrono::steady_clock::now();
+        auto now = chrono::system_clock::to_time_t(chrono::system_clock::now());
         unique_ptr<ReaderMode> reader;
         if (mode == 2) reader = make_unique<AsyncReader>(threads);
         else reader = make_unique<SyncReader>();
-        auto start = chrono::steady_clock::now();
-        auto now = chrono::system_clock::to_time_t(chrono::system_clock::now());
+        size_t count = LogMerger().merge(paths, output, size, *reader);
+        auto elapsed = chrono::duration<double>(chrono::steady_clock::now()-start).count();
+        auto end = chrono::system_clock::to_time_t(chrono::system_clock::now());
         cout << "Start: " << ctime(&now);
-        size_t count = LogMerger().merge(paths, output, block, *reader);
-        now = chrono::system_clock::to_time_t(chrono::system_clock::now());
-        cout << "End: " << ctime(&now);
-        cout << "Elapsed: " << chrono::duration<double>(chrono::steady_clock::now()-start).count() << " s\nEvents: " << count << '\n';
+        cout << "End: " << ctime(&end);
+        cout << "Elapsed: " << elapsed << " s\nEvents: " << count << '\n';
         reader->report();
     } catch (const exception& e) { cerr << e.what() << '\n'; return 1; }
 }
