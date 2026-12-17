@@ -52,6 +52,7 @@ class LogReader {
     ifstream file;
     size_t blockSize;
     string pending;
+    string partial; // Only records spanning blocks need a separate copy.
     size_t pos = 0;
     bool eof = false;
     optional<long long> previous;
@@ -79,18 +80,28 @@ public:
         return {move(data), file.eof()};
     }
     void accept(Block block) {
-        pending.erase(0, pos);
+        pending = move(block.data);
         pos = 0;
-        pending += block.data;
         eof = block.eof;
     }
     bool finished() const { return eof; }
     bool extract() {
+        if (current) {
+            current.reset();
+            partial.clear();
+        }
         auto end = pending.find('\n', pos);
-        if (end == string::npos && !eof) return false;
-        if (pos == pending.size()) { current.reset(); return true; }
+        if (end == string::npos && !eof) {
+            partial.append(pending, pos, string::npos);
+            return false;
+        }
+        if (pos == pending.size() && partial.empty()) return true;
         auto line = string_view(pending).substr(pos, end == string::npos ? end : end - pos);
         pos = end == string::npos ? pending.size() : end + 1;
+        if (!partial.empty()) {
+            partial += line;
+            line = partial;
+        }
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         try {
             current = parse(line);
@@ -277,7 +288,7 @@ public:
             readers.back()->index = active.size();
             active.push_back(readers.back().get());
         }
-        ofstream out(output);
+        ofstream out(output, ios::binary);
         if (!out) throw runtime_error("Cannot open output");
         size_t count = 0;
         try {
@@ -294,7 +305,11 @@ public:
                 auto best = queue.top();
                 queue.pop();
                 buffer += best->current->line;
+#ifdef _WIN32
+                buffer += "\r\n";
+#else
                 buffer += '\n';
+#endif
                 if (buffer.size() >= 1024 * 1024) {
                     mode.write(out, buffer);
                 }

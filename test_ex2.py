@@ -26,7 +26,8 @@ class MergeTests(unittest.TestCase):
                         self.assertIn(b'0.txt', result.stderr)
                         continue
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual((root / 'out').read_text(), expected)
+                    self.assertEqual((root / 'out').read_bytes(),
+                                     expected.replace('\n', os.linesep).encode())
                     if mode == 2:
                         totals = dict.fromkeys(names, 0)
                         for row in (root / 'read_completion.log').read_text().splitlines():
