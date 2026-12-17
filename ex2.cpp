@@ -14,6 +14,7 @@
 #include <fstream>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <memory>
 #include <charconv>
 #include <chrono>
@@ -29,10 +30,10 @@ namespace asio = boost::asio;
 
 struct Event {
     long long time;
-    string line;
+    string_view line; // Valid until the next advance of this reader.
 };
 
-Event parse(const string& line) {
+Event parse(string_view line) {
     auto end = line.find_first_of(" \t");
     if (end == string::npos) throw runtime_error("Missing message");
     long long time;
@@ -59,9 +60,16 @@ public:
     size_t index = 0;
     size_t capacity() const { return blockSize; }
     optional<Event> current;
+#ifdef _WIN32
+    optional<Block> ready;
+    exception_ptr error;
+#else
     future<Block> nextBlock;
-    LogReader(string path, size_t size): file(path, ios::binary), blockSize(size), name(path) {
-        if (!file) throw runtime_error("Cannot open " + path);
+#endif
+    LogReader(string path, size_t size): blockSize(size), name(move(path)) {}
+    void open() {
+        file.open(name, ios::binary);
+        if (!file) throw runtime_error("Cannot open " + name);
     }
     Block readBlock() {
         string data(blockSize, '\0');
@@ -81,9 +89,9 @@ public:
         auto end = pending.find('\n', pos);
         if (end == string::npos && !eof) return false;
         if (pos == pending.size()) { current.reset(); return true; }
-        string line = pending.substr(pos, end == string::npos ? end : end - pos);
+        auto line = string_view(pending).substr(pos, end == string::npos ? end : end - pos);
         pos = end == string::npos ? pending.size() : end + 1;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         try {
             current = parse(line);
             if (previous && current->time < *previous) throw runtime_error("Unsorted file");
@@ -97,6 +105,11 @@ class ReaderMode {
 public:
     virtual void start(vector<LogReader*>& readers) = 0;
     virtual void advance(LogReader& reader) = 0;
+    virtual void write(ofstream& out, string& buffer) {
+        out.write(buffer.data(), buffer.size());
+        if (!out) throw runtime_error("Write error");
+        buffer.clear();
+    }
     virtual void finish() {}
     virtual void report() {}
     virtual ~ReaderMode() = default;
@@ -105,7 +118,7 @@ public:
 class SyncReader : public ReaderMode {
 public:
     void start(vector<LogReader*>& readers) override {
-        for (auto r : readers) advance(*r);
+        for (auto r : readers) { r->open(); advance(*r); }
     }
     void advance(LogReader& r) override {
         while (!r.extract()) r.accept(r.readBlock());
@@ -115,13 +128,12 @@ public:
 class AsyncReader : public ReaderMode {
 #ifdef _WIN32
     asio::io_context io;
-    asio::executor_work_guard<asio::io_context::executor_type> work;
+    // Only the merge thread runs io, so the queue needs no mutex.
     using Handle = asio::windows::random_access_handle;
     vector<unique_ptr<Handle>> handles;
     vector<uint64_t> offsets;
     deque<function<void()>> pending;
     size_t limit, active = 0;
-    thread worker;
 #else
     mutex guard;
     asio::thread_pool pool;
@@ -129,6 +141,9 @@ class AsyncReader : public ReaderMode {
     vector<pair<size_t, size_t>> completed;
     vector<string> names;
     double waitSeconds = 0;
+    asio::thread_pool writer{1};
+    string writing;
+    future<void> written;
 #ifdef _WIN32
     void pump() {
         while (active < limit && !pending.empty()) {
@@ -154,19 +169,18 @@ class AsyncReader : public ReaderMode {
 #endif
     void schedule(LogReader& r) {
 #ifdef _WIN32
-        auto promise = make_shared<std::promise<Block>>();
-        r.nextBlock = promise->get_future();
-        asio::post(io, [this, &r, promise] {
-            pending.emplace_back([this, &r, promise] {
-                asio::co_spawn(io, read(r), [this, promise](exception_ptr e, Block block) {
-                    if (e) promise->set_exception(e);
-                    else promise->set_value(move(block));
-                    --active;
-                    pump();
-                });
+        pending.emplace_back([this, &r] {
+            asio::co_spawn(io, read(r), [this, &r](exception_ptr e, Block block) {
+                r.error = e;
+                r.ready.emplace(move(block));
+                --active;
+                pump();
             });
-            pump();
         });
+        pump();
+        // Start queued coroutines without waiting for the next block boundary.
+        if (io.stopped()) io.restart();
+        io.poll_one();
 #else
         r.nextBlock = asio::co_spawn(pool, [this, &r]() -> asio::awaitable<Block> {
             Block block = r.readBlock();
@@ -181,7 +195,7 @@ class AsyncReader : public ReaderMode {
 public:
     explicit AsyncReader(size_t n)
 #ifdef _WIN32
-        : work(asio::make_work_guard(io)), limit(n) {}
+        : limit(n) {}
 #else
         : pool(n) {}
 #endif
@@ -198,30 +212,48 @@ public:
             if (ec) { CloseHandle(h); throw boost::system::system_error(ec); }
             handles.push_back(move(handle));
             offsets.push_back(0);
+#else
+            r->open();
 #endif
         }
-#ifdef _WIN32
-        worker = thread([this] { io.run(); });
-#endif
         for (auto r : readers) schedule(*r);
         for (auto r : readers) advance(*r);
     }
     void advance(LogReader& r) override {
         while (!r.extract()) {
             auto start = chrono::steady_clock::now();
+#ifdef _WIN32
+            while (!r.ready) {
+                if (io.stopped()) io.restart();
+                if (!io.run_one()) throw runtime_error("Missing read operation");
+            }
+            if (r.error) rethrow_exception(r.error);
+            Block block = move(*r.ready);
+            r.ready.reset();
+#else
             Block block = r.nextBlock.get();
+#endif
             waitSeconds += chrono::duration<double>(chrono::steady_clock::now()-start).count();
             r.accept(move(block));
             if (!r.finished()) schedule(r);
         }
     }
+    void write(ofstream& out, string& buffer) override {
+        // At most one buffer is being written while the merger fills the other.
+        if (written.valid()) written.get();
+        writing.swap(buffer);
+        written = asio::post(writer, asio::use_future([this, &out] {
+            ReaderMode::write(out, writing);
+        }));
+    }
     void finish() override {
 #ifdef _WIN32
-        work.reset();
-        if (worker.joinable()) worker.join();
+        if (io.stopped()) io.restart();
+        io.run();
 #else
         pool.join();
 #endif
+        if (written.valid()) written.get();
     }
     void report() override {
         ofstream log("read_completion.log");
@@ -247,37 +279,35 @@ public:
         }
         ofstream out(output);
         if (!out) throw runtime_error("Cannot open output");
-        try {
-        mode.start(active);
         size_t count = 0;
-        auto compare = [](LogReader* a, LogReader* b) {
-            if (a->current->time != b->current->time) return a->current->time > b->current->time;
-            return a->index > b->index;
-        };
-        priority_queue<LogReader*, vector<LogReader*>, decltype(compare)> queue(compare);
-        for (auto r : active) if (r->current) queue.push(r);
-        string buffer;
-        buffer.reserve(1024 * 1024);
-        while (!queue.empty()) {
-            auto best = queue.top();
-            queue.pop();
-            buffer += best->current->line;
-            buffer += '\n';
-            if (buffer.size() >= 1024 * 1024) {
-                out.write(buffer.data(), buffer.size());
-                if (!out) throw runtime_error("Write error");
-                buffer.clear();
+        try {
+            mode.start(active);
+            auto compare = [](LogReader* a, LogReader* b) {
+                if (a->current->time != b->current->time) return a->current->time > b->current->time;
+                return a->index > b->index;
+            };
+            priority_queue<LogReader*, vector<LogReader*>, decltype(compare)> queue(compare);
+            for (auto r : active) if (r->current) queue.push(r);
+            string buffer;
+            buffer.reserve(1024 * 1024);
+            while (!queue.empty()) {
+                auto best = queue.top();
+                queue.pop();
+                buffer += best->current->line;
+                buffer += '\n';
+                if (buffer.size() >= 1024 * 1024) {
+                    mode.write(out, buffer);
+                }
+                ++count;
+                mode.advance(*best);
+                if (best->current) queue.push(best);
             }
-            ++count;
-            mode.advance(*best);
-            if (best->current) queue.push(best);
-        }
-        out.write(buffer.data(), buffer.size());
+            if (!buffer.empty()) mode.write(out, buffer);
+        } catch (...) { mode.finish(); throw; }
+        mode.finish();
         out.close();
         if (!out) throw runtime_error("Write error");
-        mode.finish();
         return count;
-        } catch (...) { mode.finish(); throw; }
     }
 };
 
