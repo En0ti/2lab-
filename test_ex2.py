@@ -1,4 +1,3 @@
-"""Run with python test_ex2.py [path-to-ex2]."""
 import os
 from pathlib import Path
 import subprocess

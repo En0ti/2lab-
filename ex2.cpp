@@ -30,7 +30,7 @@ namespace asio = boost::asio;
 
 struct Event {
     long long time;
-    string_view line; // Valid until the next advance of this reader.
+    string_view line;
 };
 
 Event parse(string_view line) {
@@ -52,7 +52,7 @@ class LogReader {
     ifstream file;
     size_t blockSize;
     string pending;
-    string partial; // Only records spanning blocks need a separate copy.
+    string partial;
     size_t pos = 0;
     bool eof = false;
     optional<long long> previous;
@@ -139,7 +139,6 @@ public:
 class AsyncReader : public ReaderMode {
 #ifdef _WIN32
     asio::io_context io;
-    // Only the merge thread runs io, so the queue needs no mutex.
     using Handle = asio::windows::random_access_handle;
     vector<unique_ptr<Handle>> handles;
     vector<uint64_t> offsets;
@@ -189,7 +188,6 @@ class AsyncReader : public ReaderMode {
             });
         });
         pump();
-        // Start queued coroutines without waiting for the next block boundary.
         if (io.stopped()) io.restart();
         io.poll_one();
 #else
@@ -250,7 +248,6 @@ public:
         }
     }
     void write(ofstream& out, string& buffer) override {
-        // At most one buffer is being written while the merger fills the other.
         if (written.valid()) written.get();
         writing.swap(buffer);
         written = asio::post(writer, asio::use_future([this, &out] {
