@@ -1,0 +1,14 @@
+/.vscode/
+/logs/
+*.exe
+*.log
+__pycache__/
+/result.txt
+/result.wav
+/async.txt
+/sync.txt
+/notes.txt
+/tempCodeRunnerFile.cpp
+/research_local.zip
+/benchmark_results_ex2/
+/benchmark_results_v3/result.*

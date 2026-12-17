@@ -1,7 +1,5 @@
 #include <utility>
 #include <algorithm>
-#include <queue>
-#include <deque>
 #include <thread>
 #include <functional>
 #include <limits>
@@ -9,6 +7,9 @@
 #include <boost/asio.hpp>
 #ifdef _WIN32
 #include <boost/asio/windows/random_access_handle.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
+#include <condition_variable>
+#include <malloc.h>
 #endif
 #include <iostream>
 #include <fstream>
@@ -34,55 +35,108 @@ struct Event {
 };
 
 Event parse(string_view line) {
-    auto end = line.find_first_of(" \t");
-    if (end == string::npos) throw runtime_error("Missing message");
     long long time;
-    auto r = from_chars(line.data(), line.data() + end, time);
-    if (r.ec != errc{} || r.ptr != line.data() + end)
+    auto end = line.data() + line.size();
+    auto r = from_chars(line.data(), end, time);
+    if (r.ec != errc{} || r.ptr == end || (*r.ptr != ' ' && *r.ptr != '\t'))
         throw runtime_error("Invalid timestamp");
     return {time, line};
 }
 
 struct Block {
-    string data;
-    bool eof;
+#ifdef _WIN32
+    struct Free {
+        void operator()(char* p) const { _aligned_free(p); }
+    };
+    unique_ptr<char[], Free> data;
+#else
+    unique_ptr<char[]> data;
+#endif
+    size_t bytes = 0;
+    bool eof = false;
+
+    void allocate(size_t size) {
+        if (data) return;
+#ifdef _WIN32
+        data.reset(static_cast<char*>(_aligned_malloc(size, 4096)));
+        if (!data) throw bad_alloc();
+#else
+        data.reset(new char[size]);
+#endif
+    }
 };
 
 class LogReader {
     ifstream file;
     size_t blockSize;
-    string pending;
+    Block currentBlock;
+    string_view pending;
     string partial;
     size_t pos = 0;
     bool eof = false;
     optional<long long> previous;
 public:
     string name;
+    bool direct;
     size_t index = 0;
     size_t capacity() const { return blockSize; }
     optional<Event> current;
 #ifdef _WIN32
+    HANDLE source = INVALID_HANDLE_VALUE;
+    mutex gate;
+    condition_variable arrived;
+    Block spare;
     optional<Block> ready;
     exception_ptr error;
+    ~LogReader() {
+        if (source != INVALID_HANDLE_VALUE) CloseHandle(source);
+    }
 #else
     future<Block> nextBlock;
 #endif
-    LogReader(string path, size_t size): blockSize(size), name(move(path)) {}
+    LogReader(string path, size_t size, bool raw): blockSize(size), name(move(path)), direct(raw) {}
     void open() {
+#ifdef _WIN32
+        if (direct) {
+            source = CreateFileW(filesystem::path(name).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                 nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+            if (source == INVALID_HANDLE_VALUE) throw runtime_error("Cannot open " + name);
+            return;
+        }
+#endif
         file.open(name, ios::binary);
         if (!file) throw runtime_error("Cannot open " + name);
     }
     Block readBlock() {
-        string data(blockSize, '\0');
-        file.read(data.data(), data.size());
-        data.resize(file.gcount());
+        Block block;
+#ifdef _WIN32
+        block = move(spare);
+#endif
+        block.allocate(blockSize);
+#ifdef _WIN32
+        if (direct) {
+            DWORD n = 0;
+            if (!ReadFile(source, block.data.get(), DWORD(blockSize), &n, nullptr))
+                throw system_error(GetLastError(), system_category(), name);
+            block.bytes = n;
+            block.eof = n < blockSize;
+            return block;
+        }
+#endif
+        file.read(block.data.get(), blockSize);
+        block.bytes = file.gcount();
+        block.eof = file.eof();
         if (file.bad() || (file.fail() && !file.eof())) throw runtime_error(name + ": Read error");
-        return {move(data), file.eof()};
+        return block;
     }
     void accept(Block block) {
-        pending = move(block.data);
+#ifdef _WIN32
+        spare = move(currentBlock);
+#endif
+        currentBlock = move(block);
+        pending = string_view(currentBlock.data.get(), currentBlock.bytes);
         pos = 0;
-        eof = block.eof;
+        eof = currentBlock.eof;
     }
     bool finished() const { return eof; }
     bool extract() {
@@ -142,8 +196,10 @@ class AsyncReader : public ReaderMode {
     using Handle = asio::windows::random_access_handle;
     vector<unique_ptr<Handle>> handles;
     vector<uint64_t> offsets;
-    deque<function<void()>> pending;
-    size_t limit, active = 0;
+    using Jobs = asio::experimental::concurrent_channel<void(boost::system::error_code, LogReader*)>;
+    unique_ptr<Jobs> jobs;
+    size_t limit;
+    thread worker;
 #else
     mutex guard;
     asio::thread_pool pool;
@@ -155,47 +211,47 @@ class AsyncReader : public ReaderMode {
     string writing;
     future<void> written;
 #ifdef _WIN32
-    void pump() {
-        while (active < limit && !pending.empty()) {
-            auto job = move(pending.front());
-            pending.pop_front();
-            ++active;
-            job();
+    asio::awaitable<void> serve() {
+        for (;;) {
+            auto r = co_await jobs->async_receive(asio::use_awaitable);
+            if (!r) co_return;
+            Block block;
+            exception_ptr error;
+            try {
+                auto i = r->index;
+                block = move(r->spare);
+                block.allocate(r->capacity());
+                boost::system::error_code ec;
+                auto n = co_await handles[i]->async_read_some_at(offsets[i],
+                    asio::buffer(block.data.get(), r->capacity()), asio::redirect_error(asio::use_awaitable, ec));
+                if (ec && ec != asio::error::eof)
+                    throw runtime_error(r->name + ": " + ec.message());
+                offsets[i] += n;
+                block.bytes = n;
+                block.eof = ec == asio::error::eof || n == 0 || (r->direct && n < r->capacity());
+                completed.emplace_back(i, n);
+            } catch (...) {
+                error = current_exception();
+            }
+            {
+                lock_guard lock(r->gate);
+                r->error = error;
+                r->ready.emplace(move(block));
+            }
+            r->arrived.notify_one();
         }
-    }
-    asio::awaitable<Block> read(LogReader& r) {
-        string data(r.capacity(), '\0');
-        boost::system::error_code ec;
-        auto& offset = offsets[r.index];
-        size_t n = co_await asio::async_read_at(*handles[r.index], offset,
-            asio::buffer(data), asio::redirect_error(asio::use_awaitable, ec));
-        if (ec && ec != asio::error::eof)
-            throw boost::system::system_error(ec);
-        offset += n;
-        data.resize(n);
-        completed.emplace_back(r.index, n);
-        co_return Block{move(data), ec == asio::error::eof || n == 0};
     }
 #endif
     void schedule(LogReader& r) {
 #ifdef _WIN32
-        pending.emplace_back([this, &r] {
-            asio::co_spawn(io, read(r), [this, &r](exception_ptr e, Block block) {
-                r.error = e;
-                r.ready.emplace(move(block));
-                --active;
-                pump();
-            });
-        });
-        pump();
-        if (io.stopped()) io.restart();
-        io.poll_one();
+        if (!jobs->try_send(boost::system::error_code{}, &r))
+            throw runtime_error("Read queue full");
 #else
         r.nextBlock = asio::co_spawn(pool, [this, &r]() -> asio::awaitable<Block> {
             Block block = r.readBlock();
             {
                 lock_guard<mutex> lock(guard);
-                completed.emplace_back(r.index, block.data.size());
+                completed.emplace_back(r.index, block.bytes);
             }
             co_return move(block);
         }, asio::use_future);
@@ -214,7 +270,8 @@ public:
 #ifdef _WIN32
             auto handle = make_unique<Handle>(io);
             HANDLE h = CreateFileW(filesystem::path(r->name).wstring().c_str(), GENERIC_READ,
-                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED |
+                (r->direct ? FILE_FLAG_NO_BUFFERING : 0), nullptr);
             if (h == INVALID_HANDLE_VALUE) throw runtime_error("Cannot open async: " + r->name);
             boost::system::error_code ec;
             handle->assign(h, ec);
@@ -225,6 +282,12 @@ public:
             r->open();
 #endif
         }
+#ifdef _WIN32
+        limit = min(limit, readers.size());
+        jobs = make_unique<Jobs>(io, readers.size() + limit);
+        for (size_t i = 0; i < limit; ++i) asio::co_spawn(io, serve(), asio::detached);
+        worker = thread([this] { io.run(); });
+#endif
         for (auto r : readers) schedule(*r);
         for (auto r : readers) advance(*r);
     }
@@ -232,13 +295,12 @@ public:
         while (!r.extract()) {
             auto start = chrono::steady_clock::now();
 #ifdef _WIN32
-            while (!r.ready) {
-                if (io.stopped()) io.restart();
-                if (!io.run_one()) throw runtime_error("Missing read operation");
-            }
+            unique_lock lock(r.gate);
+            r.arrived.wait(lock, [&r] { return r.ready.has_value(); });
             if (r.error) rethrow_exception(r.error);
             Block block = move(*r.ready);
             r.ready.reset();
+            lock.unlock();
 #else
             Block block = r.nextBlock.get();
 #endif
@@ -256,8 +318,11 @@ public:
     }
     void finish() override {
 #ifdef _WIN32
-        if (io.stopped()) io.restart();
-        io.run();
+        if (worker.joinable()) {
+            for (size_t i = 0; i < limit; ++i)
+                jobs->try_send(boost::system::error_code{}, nullptr);
+            worker.join();
+        }
 #else
         pool.join();
 #endif
@@ -274,14 +339,14 @@ public:
 
 class LogMerger {
 public:
-    size_t merge(const vector<string>& paths, const string& output, size_t block, ReaderMode& mode) {
+    size_t merge(const vector<string>& paths, const string& output, size_t block, ReaderMode& mode, bool direct) {
         vector<unique_ptr<LogReader>> readers;
         vector<LogReader*> active;
         for (auto& path : paths) {
             if (filesystem::weakly_canonical(path) == filesystem::weakly_canonical(output) ||
                 (filesystem::exists(output) && filesystem::equivalent(path, output)))
                 throw runtime_error("Output equals input");
-            readers.push_back(make_unique<LogReader>(path, block));
+            readers.push_back(make_unique<LogReader>(path, block, direct));
             readers.back()->index = active.size();
             active.push_back(readers.back().get());
         }
@@ -294,25 +359,37 @@ public:
                 if (a->current->time != b->current->time) return a->current->time > b->current->time;
                 return a->index > b->index;
             };
-            priority_queue<LogReader*, vector<LogReader*>, decltype(compare)> queue(compare);
-            for (auto r : active) if (r->current) queue.push(r);
+            vector<LogReader*> queue;
+            for (auto r : active) if (r->current) queue.push_back(r);
+            make_heap(queue.begin(), queue.end(), compare);
             string buffer;
-            buffer.reserve(1024 * 1024);
+            constexpr size_t outputSize = 1024 * 1024;
+            buffer.reserve(outputSize);
             while (!queue.empty()) {
-                auto best = queue.top();
-                queue.pop();
+                auto best = queue.front();
                 buffer += best->current->line;
 #ifdef _WIN32
                 buffer += "\r\n";
 #else
                 buffer += '\n';
 #endif
-                if (buffer.size() >= 1024 * 1024) {
+                if (buffer.size() >= outputSize) {
                     mode.write(out, buffer);
                 }
                 ++count;
                 mode.advance(*best);
-                if (best->current) queue.push(best);
+                if (!best->current) {
+                    queue.front() = queue.back();
+                    queue.pop_back();
+                }
+                size_t parent = 0;
+                while (2 * parent + 1 < queue.size()) {
+                    auto child = 2 * parent + 1;
+                    if (child + 1 < queue.size() && compare(queue[child], queue[child + 1])) ++child;
+                    if (!compare(queue[parent], queue[child])) break;
+                    swap(queue[parent], queue[child]);
+                    parent = child;
+                }
             }
             if (!buffer.empty()) mode.write(out, buffer);
         } catch (...) { mode.finish(); throw; }
@@ -346,6 +423,12 @@ int main(int argc, char** argv) {
             if (end != value.size() || n <= 0) throw runtime_error("Invalid number: " + value);
             return n;
         };
+        bool direct = argc > 1 && string_view(argv[1]) == "--direct";
+        if (direct) {
+            if (argc < 7) throw runtime_error("Usage: ex2 --direct output block_size mode concurrency input...");
+            ++argv;
+            --argc;
+        }
         if (argc == 1) {
             ifstream config("config2.ini");
             if (!config) throw runtime_error("Cannot open config2.ini");
@@ -359,6 +442,10 @@ int main(int argc, char** argv) {
                 if (key == "input" || key == "input_dir") addInputs(paths, value);
                 else if (key == "output") output = value;
                 else if (key == "block_size") size = number(value);
+                else if (key == "direct") {
+                    if (value != "0" && value != "1") throw runtime_error("direct must be 0 or 1");
+                    direct = value == "1";
+                }
                 else if (key == "mode") { auto n = number(value); if (n > 2) throw runtime_error("Invalid mode"); mode = n; }
                 else if (key == "concurrency") { auto n = number(value); if (n > 1024) throw runtime_error("Too many workers"); threads = n; }
                 else throw runtime_error("Unknown key: " + key);
@@ -373,6 +460,11 @@ int main(int argc, char** argv) {
         }
         if (paths.empty() || output.empty() || size <= 0 || mode < 1 || mode > 2 || size > numeric_limits<int>::max())
             throw runtime_error("Incomplete or invalid configuration");
+#ifndef _WIN32
+        if (direct) throw runtime_error("Direct reading requires Windows");
+#endif
+        if (direct && size % 4096 != 0)
+            throw runtime_error("Direct reading requires block_size to be a multiple of 4096 bytes");
         if (mode == 2) {
             auto log = filesystem::weakly_canonical("read_completion.log");
             if (filesystem::weakly_canonical(output) == log) throw runtime_error("Output equals completion log");
@@ -383,9 +475,12 @@ int main(int argc, char** argv) {
         unique_ptr<ReaderMode> reader;
         if (mode == 2) reader = make_unique<AsyncReader>(threads);
         else reader = make_unique<SyncReader>();
-        size_t count = LogMerger().merge(paths, output, size, *reader);
+        size_t count = LogMerger().merge(paths, output, size, *reader, direct);
         auto elapsed = chrono::duration<double>(chrono::steady_clock::now()-start).count();
         auto end = chrono::system_clock::to_time_t(chrono::system_clock::now());
+        cout << "Mode: " << (mode == 2 ? "async" : "sync")
+             << ", input: " << (direct ? "direct" : "buffered")
+             << ", block: " << size << ", concurrency: " << (mode == 2 ? threads : 1) << '\n';
         cout << "Start: " << ctime(&now);
         cout << "End: " << ctime(&end);
         cout << "Elapsed: " << elapsed << " s\nEvents: " << count << '\n';
